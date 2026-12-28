@@ -34,11 +34,13 @@ WORKBUDDY_AUTH_FILE 指定。任何模式下都不会打印令牌，可安全分
 """
 
 import base64
+import http.client
 import json
 import math
 import ntpath
 import os
 import plistlib
+import queue
 import re
 import ssl
 import subprocess
@@ -55,7 +57,9 @@ from datetime import date, datetime
 DEFAULT_ENDPOINT = "https://copilot.tencent.com"
 DEFAULT_CHAT_MODEL = "hy4flash-free"   # 桌面端「Hy4 flash」对应的免费模型 ID
 DEFAULT_CHAT_PROMPT = "你好"
-CHAT_PATH = "/v2/chat/completions"
+CHAT_ORIGIN = "workbuddy-app"          # 与桌面端普通对话一致的会话来源
+CONVERSATIONS_PATH = "/v2/as/conversations/"
+CHAT_ACP_TIMEOUT = 90.0                # 等待模型回复的最长秒数
 AUTH_BASENAME = os.path.join("CodeBuddyExtension", "Data", "Public", "auth", "workbuddy-desktop.info")
 # Linux 没有桌面端，入口是 CodeBuddy CLI；它写出的凭据文件名不同、放在 XDG 数据目录
 # （issue #4 实测：~/.local/share/CodeBuddyExtension/Data/Public/auth/Tencent-Cloud.coding-copilot.info，
@@ -1623,11 +1627,295 @@ def _chat_label(model):
     return model
 
 
-def run_chat(headers, endpoint, model=None, prompt=None):
-    """每日新对话任务：用 Hy4 flash 模型发一句「你好」。
+class _AcpError(Exception):
+    """云端会话 ACP 交互失败（已脱敏，不含 token）。"""
 
-    直接调用桌面端同一套 /v2/chat/completions 流式接口，不带历史上下文，
-    每次都是一次全新的对话请求。响应是 SSE，逐行读到结束即可。
+
+def _acp_content_text(content):
+    """从 ACP 内容块里取出文本。"""
+    if isinstance(content, str):
+        return content
+    if isinstance(content, dict):
+        if isinstance(content.get("text"), str):
+            return content["text"]
+        if isinstance(content.get("content"), str):
+            return content["content"]
+        return ""
+    if isinstance(content, list):
+        return "".join(_acp_content_text(item) for item in content)
+    return ""
+
+
+class _AcpChat:
+    """与 WorkBuddy 云端会话沙箱的 ACP（Agent Client Protocol）连接。
+
+    客户端真实对话走的是：POST /v2/as/conversations/ 新建会话拿到 link/token，
+    再用 SSE 建立连接，通过 JSON-RPC 发送 initialize / session/set_model /
+    session/prompt。这样会话才会真正落库并计入客户端活跃记录，单纯调
+    /v2/chat/completions 不会生成会话。
+    """
+
+    def __init__(self, link, token):
+        if not isinstance(link, str) or not isinstance(token, str) or not link or not token:
+            raise ValueError("缺少会话连接地址或令牌")
+        self._token = token
+        self._parts = urllib.parse.urlsplit(link)
+        if self._parts.scheme not in ("http", "https") or not self._parts.hostname:
+            raise ValueError("会话连接地址无效")
+        self._events = queue.Queue()
+        self._connection_id = None
+        self._ready = threading.Event()
+        self._closed = threading.Event()
+        self._error = None
+        self._sse_conn = None
+        self._next_id = 1
+
+    def _new_connection(self, timeout):
+        host = self._parts.hostname
+        port = self._parts.port
+        path = self._parts.path or "/"
+        if self._parts.query:
+            path += "?" + self._parts.query
+        if self._parts.scheme == "https":
+            conn = http.client.HTTPSConnection(
+                host, port=port, timeout=timeout, context=ssl.create_default_context())
+        else:
+            conn = http.client.HTTPConnection(host, port=port, timeout=timeout)
+        return conn, path
+
+    def _base_headers(self):
+        return {"Host": self._parts.netloc,
+                "Authorization": "Bearer " + self._token,
+                "User-Agent": "workbuddy-acp-client"}
+
+    def connect(self, timeout=20.0):
+        def run():
+            conn = None
+            try:
+                conn, path = self._new_connection(timeout=max(timeout, 10.0))
+                self._sse_conn = conn
+                headers = self._base_headers()
+                headers.update({"Accept": "text/event-stream",
+                                "X-Request-ID": uuid.uuid4().hex,
+                                "Cache-Control": "no-cache"})
+                conn.request("GET", path, headers=headers)
+                resp = conn.getresponse()
+                if resp.status != 200:
+                    detail = resp.read(300).decode("utf-8", "replace").strip()
+                    self._error = "ACP 连接失败（HTTP %s%s）" % (
+                        resp.status, "：" + detail[:120] if detail else "")
+                    self._ready.set()
+                    return
+                connection_id = resp.getheader("Acp-Connection-Id")
+                if not connection_id:
+                    self._error = "ACP 连接缺少会话连接标识"
+                    self._ready.set()
+                    return
+                self._connection_id = connection_id
+                self._ready.set()
+                buf = []
+                while not self._closed.is_set():
+                    raw = resp.readline()
+                    if not raw:
+                        break
+                    line = raw.decode("utf-8", "replace").rstrip("\r\n")
+                    if line.startswith("data:"):
+                        buf.append(line[5:].strip())
+                    elif not line.strip() and buf:
+                        data = "\n".join(buf)
+                        buf = []
+                        try:
+                            obj = json.loads(data)
+                        except ValueError:
+                            continue
+                        if isinstance(obj, dict):
+                            self._events.put(obj)
+            except Exception as exc:
+                if not self._ready.is_set():
+                    self._error = "ACP 连接异常（%s: %s）" % (type(exc).__name__, exc)
+                    self._ready.set()
+                elif not self._closed.is_set():
+                    self._events.put({"__transport_error__": "%s: %s" % (
+                        type(exc).__name__, exc)})
+            finally:
+                if conn is not None:
+                    try:
+                        conn.close()
+                    except Exception:
+                        pass
+                self._closed.set()
+                if not self._ready.is_set():
+                    self._error = self._error or "ACP 连接已关闭"
+                    self._ready.set()
+
+        threading.Thread(target=run, daemon=True).start()
+        if not self._ready.wait(timeout):
+            self.close()
+            raise TimeoutError("ACP 连接超时")
+        if self._error or not self._connection_id:
+            self.close()
+            raise RuntimeError(self._error or "ACP 连接失败")
+
+    def _post(self, payload, timeout, drain=False):
+        body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        conn, path = self._new_connection(timeout=max(1.0, timeout))
+        headers = self._base_headers()
+        headers.update({"Content-Type": "application/json",
+                        "Accept": "application/json, text/event-stream",
+                        "Acp-Connection-Id": self._connection_id or "",
+                        "X-Request-ID": uuid.uuid4().hex})
+        try:
+            conn.request("POST", path, body=body, headers=headers)
+            resp = conn.getresponse()
+            status = resp.status
+            ctype = (resp.getheader("Content-Type") or "").lower()
+            if drain:
+                while resp.read(4096):
+                    pass
+                return status, ctype, None
+            raw = resp.read().decode("utf-8", "replace")
+            parsed = None
+            if "application/json" in ctype and raw.strip():
+                try:
+                    parsed = json.loads(raw)
+                except ValueError:
+                    parsed = None
+            if parsed is None and raw.strip():
+                parsed = {"raw": raw[:300]}
+            return status, ctype, parsed if isinstance(parsed, dict) else {}
+        finally:
+            try:
+                conn.close()
+            except Exception:
+                pass
+
+    def _check_rpc_error(self, obj):
+        err = obj.get("error")
+        if not err:
+            return
+        if isinstance(err, dict):
+            msg = err.get("message") or err.get("code") or json.dumps(err, ensure_ascii=False)
+        else:
+            msg = str(err)
+        raise _AcpError(str(msg)[:200])
+
+    def request(self, method, params=None, timeout=20.0):
+        rid = self._next_id
+        self._next_id += 1
+        payload = {"jsonrpc": "2.0", "id": rid, "method": method}
+        if params is not None:
+            payload["params"] = params
+        status, _ctype, parsed = self._post(payload, timeout)
+        if status < 200 or status >= 300:
+            detail = json.dumps(parsed, ensure_ascii=False)[:200] if parsed else ""
+            raise _AcpError("ACP %s 返回 HTTP %s%s" % (
+                method, status, "：" + detail if detail else ""))
+        if parsed and parsed.get("id") == rid:
+            self._check_rpc_error(parsed)
+            return parsed.get("result") or {}
+        deadline = time.monotonic() + max(1.0, timeout)
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError("等待 ACP %s 响应超时" % method)
+            try:
+                ev = self._events.get(timeout=min(0.5, remaining))
+            except queue.Empty:
+                if self._closed.is_set():
+                    raise RuntimeError(self._error or "ACP 连接已关闭")
+                continue
+            if ev.get("__transport_error__"):
+                raise RuntimeError(ev["__transport_error__"])
+            if ev.get("id") == rid:
+                self._check_rpc_error(ev)
+                return ev.get("result") or {}
+
+    def notify(self, method, params=None, timeout=15.0):
+        payload = {"jsonrpc": "2.0", "method": method}
+        if params is not None:
+            payload["params"] = params
+        status, _ctype, _parsed = self._post(payload, timeout)
+        if status < 200 or status >= 300:
+            raise _AcpError("ACP %s 返回 HTTP %s" % (method, status))
+
+    def prompt(self, session_id, text, timeout):
+        rid = self._next_id
+        self._next_id += 1
+        payload = {"jsonrpc": "2.0", "id": rid, "method": "session/prompt",
+                   "params": {"sessionId": session_id,
+                              "prompt": [{"type": "text", "text": text}]}}
+
+        def send():
+            try:
+                status, _ctype, _parsed = self._post(payload, timeout=timeout, drain=True)
+                if status < 200 or status >= 300:
+                    self._events.put({"__prompt_error__": "ACP session/prompt 返回 HTTP %s" % status})
+            except Exception as exc:
+                self._events.put({"__prompt_error__": "%s: %s" % (type(exc).__name__, exc)})
+
+        threading.Thread(target=send, daemon=True).start()
+        deadline = time.monotonic() + max(1.0, timeout)
+        pieces = []
+        stop_reason = None
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError("等待模型回复超时")
+            try:
+                ev = self._events.get(timeout=min(0.5, remaining))
+            except queue.Empty:
+                continue
+            if ev.get("__prompt_error__"):
+                raise _AcpError(ev["__prompt_error__"])
+            if ev.get("__transport_error__"):
+                raise RuntimeError(ev["__transport_error__"])
+            if ev.get("id") == rid:
+                self._check_rpc_error(ev)
+                result = ev.get("result") or {}
+                stop_reason = result.get("stopReason") or stop_reason
+                break
+            method = ev.get("method")
+            if method == "session/update":
+                update = (ev.get("params") or {}).get("update") or {}
+                if update.get("sessionUpdate") == "agent_message_chunk":
+                    chunk = _acp_content_text(update.get("content"))
+                    if chunk:
+                        pieces.append(chunk)
+            elif method in ("session/endTurn", "session/end_turn"):
+                params = ev.get("params") or {}
+                stop_reason = params.get("stopReason") or "end_turn"
+                break
+            elif method in ("session/error", "session/error_occurred"):
+                raise _AcpError(json.dumps(ev.get("params") or {}, ensure_ascii=False)[:200])
+        return "".join(pieces).strip(), stop_reason
+
+    def close(self):
+        self._closed.set()
+        conn = self._sse_conn
+        self._sse_conn = None
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
+
+
+def _chat_delete_conversation(endpoint, headers, conversation_id):
+    """失败清理：删掉刚建的空会话，避免在会话列表里留垃圾。"""
+    try:
+        post(endpoint + CONVERSATIONS_PATH
+             + urllib.parse.quote(str(conversation_id), safe="") + "/delete",
+             headers, {})
+    except Exception:
+        pass
+
+
+def run_chat(headers, endpoint, model=None, prompt=None):
+    """每日新对话任务：用 Hy4 flash 新建一条真实会话并发送「你好」。
+
+    与桌面端一致：先在 /v2/as/conversations/ 建会话，再连云端沙箱的 ACP
+    发 initialize → session/set_model → session/prompt。这样会话会出现在
+    WorkBuddy 会话列表里、并计入成长中心每日活跃分（日历打卡）。
     返回 (退出码, 汇报 dict)。401/403 仍按认证失败处理。
     """
     model = (model or os.environ.get("WORKBUDDY_CHAT_MODEL") or DEFAULT_CHAT_MODEL).strip()
@@ -1638,84 +1926,78 @@ def run_chat(headers, endpoint, model=None, prompt=None):
         return 1, {"result": "TIMEOUT", "model": model,
                    "report": "时间预算耗尽，新对话任务跳过"}
 
-    payload = {
-        "model": model,
-        "messages": [{"role": "user", "content": prompt}],
-        "stream": True,
-    }
-    body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
-    chat_headers = dict(headers)
-    chat_headers["Accept"] = "text/event-stream"
-    req = urllib.request.Request(endpoint + CHAT_PATH, data=body,
-                                 headers=chat_headers, method="POST")
-    timeout = max(1.0, min(REQUEST_TIMEOUT * 2, _budget_left()))
-
-    pieces = []
-    reasoning_seen = False
-    finish = None
-    http_status = None
-    try:
-        ctx = ssl.create_default_context()
-        with urllib.request.urlopen(req, timeout=timeout, context=ctx) as resp:
-            http_status = resp.status
-            for raw in resp:
-                if _budget_left() <= 0:
-                    break
-                line = raw.decode("utf-8", "replace").strip()
-                if not line or not line.startswith("data:"):
-                    continue
-                data = line[5:].strip()
-                if data == "[DONE]":
-                    break
-                try:
-                    obj = json.loads(data)
-                except ValueError:
-                    continue
-                for choice in (obj.get("choices") or []):
-                    delta = choice.get("delta") or {}
-                    if delta.get("content"):
-                        pieces.append(delta["content"])
-                    if delta.get("reasoning_content"):
-                        reasoning_seen = True
-                    if choice.get("finish_reason"):
-                        finish = choice["finish_reason"]
-    except urllib.error.HTTPError as e:
-        code = e.code
-        if code in (401, 403):
-            return 1, _auth_failure(code)
-        raw = ""
-        try:
-            raw = e.read().decode("utf-8", "replace")[:500]
-        except Exception:
-            pass
-        msg = ""
-        try:
-            parsed = json.loads(raw)
-            if isinstance(parsed, dict):
-                msg = parsed.get("msg") or parsed.get("message") or ""
-        except Exception:
-            pass
-        return 1, {"result": "ERROR", "http": code, "model": model,
-                   "report": "新对话失败（%s HTTP %s%s）" % (
-                       label, code, "：" + msg if msg else "")}
-    except urllib.error.URLError as e:
+    ccode, cbody = post(endpoint + CONVERSATIONS_PATH, headers,
+                        {"conversationOrigin": CHAT_ORIGIN, "model": model})
+    if ccode == CODE_BUDGET_OUT:
+        return 1, {"result": "TIMEOUT", "model": model,
+                   "report": "时间预算耗尽，新建会话失败"}
+    if ccode == CODE_NO_NETWORK:
         return 1, {"result": "NETWORK", "model": model,
-                   "report": "新对话请求失败（网络不可达：%s）" % (e.reason,)}
+                   "report": "新建会话失败（网络不可达）"}
+    if ccode in (401, 403):
+        return 1, _auth_failure(ccode)
 
-    except Exception as e:
-        return 1, {"result": "ERROR", "model": model,
-                   "report": "新对话异常（%s: %s）" % (type(e).__name__, e)}
+    msg = ""
+    if isinstance(cbody, dict):
+        msg = cbody.get("msg") or cbody.get("message") or ""
+    if not (200 <= ccode < 300) or not isinstance(cbody, dict) or cbody.get("code") != 0:
+        return 1, {"result": "ERROR", "model": model, "http": ccode,
+                   "report": "新建会话失败（%s HTTP %s%s）" % (
+                       label, ccode, "：" + str(msg)[:120] if msg else "")}
 
-    reply = "".join(pieces).strip()
+    data = cbody.get("data") if isinstance(cbody, dict) else None
+    session_info = data.get("session") if isinstance(data, dict) else None
+    conv_id = str(data.get("id") or "") if isinstance(data, dict) else ""
+    session_id = str((session_info or {}).get("sessionId") or conv_id)
+    link = (session_info or {}).get("link")
+    token = (session_info or {}).get("token")
+    if not conv_id or not link or not token:
+        return 1, {"result": "ERROR", "model": model, "http": ccode,
+                   "report": "新建会话返回数据不完整，无法继续对话"}
+
+    acp = None
+    try:
+        acp = _AcpChat(link, token)
+        acp.connect(timeout=min(20.0, max(1.0, _budget_left())))
+        acp.request("initialize", {
+            "protocolVersion": 1,
+            "clientInfo": {"name": "workbuddy-acp-client", "version": "1.0.0"},
+            "clientCapabilities": {},
+        }, timeout=min(20.0, max(1.0, _budget_left())))
+        acp.notify("notifications/initialized", {},
+                   timeout=min(15.0, max(1.0, _budget_left())))
+        acp.request("session/set_model", {
+            "sessionId": session_id, "modelId": model,
+        }, timeout=min(20.0, max(1.0, _budget_left())))
+        reply, reason = acp.prompt(session_id, prompt,
+                                   timeout=min(CHAT_ACP_TIMEOUT, max(1.0, _budget_left())))
+    except TimeoutError as exc:
+        _chat_delete_conversation(endpoint, headers, conv_id)
+        return 1, {"result": "TIMEOUT", "model": model, "conversation_id": conv_id,
+                   "report": "已在新建会话中发送「%s」，但%s（%s）" % (
+                       prompt, str(exc) or "等待超时", label)}
+    except _AcpError as exc:
+        _chat_delete_conversation(endpoint, headers, conv_id)
+        return 1, {"result": "CHAT_ERROR", "model": model, "conversation_id": conv_id,
+                   "report": "新会话对话失败（%s：%s）" % (label, str(exc)[:160])}
+    except Exception as exc:
+        _chat_delete_conversation(endpoint, headers, conv_id)
+        return 1, {"result": "ERROR", "model": model, "conversation_id": conv_id,
+                   "report": "新会话对话异常（%s: %s）" % (type(exc).__name__, exc)}
+    finally:
+        if acp is not None:
+            acp.close()
+
     preview = re.sub(r"\s+", " ", reply)[:60]
-    if reply or finish:
-        detail = "，模型已回复「%s」" % preview if preview else ""
-        return 0, {"result": "CHAT_OK", "model": model, "http": http_status,
-                   "finish_reason": finish, "reply_preview": preview,
-                   "report": "已在新建对话中用 %s 发送「%s」%s" % (label, prompt, detail)}
-    extra = "（只收到思考过程）" if reasoning_seen else ""
-    return 1, {"result": "CHAT_EMPTY", "model": model, "http": http_status,
-               "report": "新对话已发送，但模型未返回有效内容%s" % extra}
+    if not reply:
+        _chat_delete_conversation(endpoint, headers, conv_id)
+        return 1, {"result": "CHAT_EMPTY", "model": model, "conversation_id": conv_id,
+                   "report": "已在新建会话中发送「%s」，但模型未返回正文（%s）" % (
+                       prompt, reason or "无内容")}
+    return 0, {"result": "CHAT_OK", "model": model, "conversation_id": conv_id,
+               "finish_reason": reason, "reply_preview": preview,
+               "report": "已在新建会话中用 %s 发送「%s」，模型已回复「%s」" % (
+                   label, prompt, preview)}
 
 
 def run_auto(headers, endpoint):

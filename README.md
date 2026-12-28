@@ -175,7 +175,7 @@ tail -3 ~/.workbuddy/auth/renew.log
 | 📅 **每日自动签到** | 每天自动领取 WorkBuddy「Buddy 加油站」签到积分；先查状态，已签自动跳过，幂等安全 |
 | 🐾 **成长中心** | 领宠物旅行礼物、派 Buddy 出发、领取每日/阶段任务奖励、断签自动补登、连登奖励兑换、开盲盒抽奖、能量开 Buddy 盲盒；已领取或暂时做不了的项自动跳过，不再报错 |
 | 🐱 **宠物旅行修复** | 修复「只派出、旅行结束后不领积分」的问题：旅行状态到达或已到到达时间都会发起领取，按桌面端约定发送空对象，领取过则按跳过处理不报错 |
-| 💬 **每日新对话** | 每天新建一次对话，用 **Hy4 flash** 模型发送「你好」（对应模型 ID `hy4flash-free`），每个定时轮次执行一次 |
+| 💬 **每日新对话** | 每天用 **Hy4 flash** 模型（`hy4flash-free`）真实新建一条 WorkBuddy 会话并发送「你好」：会出现在会话列表、计入成长中心每日活跃（日历打卡），每个定时轮次执行一次 |
 | ⏰ **云端双定时** | GitHub Actions 每天北京时间 **05:00、18:00** 各执行一轮完整流程；失败自动发邮件提醒 |
 | 🔄 **凭据自动续期** | 本机每天导出最新明文凭据、服务端校验 HTTP 200 后自动更新云端 Secret（可选，需一次性 PAT 授权与 PyNaCl） |
 | 🔐 **零密钥、可公开复用** | 仓库不含任何密钥或个人信息；不写死账号、路径、仓库名——运行时自动探测凭据、客户端运行时与目标仓库 |
@@ -235,7 +235,7 @@ python signin.py doctor         # 离线检查凭据格式与运行时能力，�
 2. **获取 access token**：明文直接使用；加密信封经本机客户端运行时解密（`doctor` 可检查能力）。
 3. **签到**：`POST /v2/billing/meter/checkin-activity-status` 查询状态 → 未签则 `POST /v2/billing/meter/daily-checkin` 领取。
 4. **成长中心**：按顺序执行宠物旅行领取/派出、任务领取与领奖、断签补登、连登兑换、盲盒抽奖等，单步失败不会掩盖其他步骤结果，部分成功如实汇报。
-5. **新对话**：`POST /v2/chat/completions`，模型 `hy4flash-free`，消息仅一条 `{"role":"user","content":"你好"}`，不带历史上下文。
+5. **新对话**：`POST /v2/as/conversations/` 新建真实会话（来源 `workbuddy-app`）→ 通过云端会话的 ACP 接口连接沙箱 → `session/set_model` 指定 `hy4flash-free` → `session/prompt` 发送「你好」并读取模型回复；会话会落库到账号会话列表并计入成长中心活跃分。
 6. **汇报输出**：每轮输出一行 JSON（含 `result`、`report`、`needs_attention` 等），云端写入 Actions 运行摘要；本机静默模式写入 `signin.log`。
 
 云端工作流定义在 [`.github/workflows/auto-signin.yml`](.github/workflows/auto-signin.yml)，测试工作流定义在 [`.github/workflows/tests.yml`](.github/workflows/tests.yml)。
@@ -255,6 +255,7 @@ python signin.py doctor         # 离线检查凭据格式与运行时能力，�
 | `AUTH_ERROR / RUNTIME_NOT_FOUND` | 找不到客户端运行时，用 `WORKBUDDY_EXE` 指定 WorkBuddy 可执行文件 |
 | 定时没触发或延迟 | GitHub 免费版 schedule 在整点高峰会有几分钟到几十分钟排队延迟，属正常；若 Fork 后未启用 Actions 需先点 Enable workflow |
 | 某项显示「已跳过」 | 正常：当天已签到/已领过/暂时没有可领取内容，脚本会自动跳过，不算失败 |
+| 新对话报 `CHAT_ERROR` / `CHAT_EMPTY` / `TIMEOUT` | 新建会话或等待模型回复失败；失败时脚本会自动删除刚建的空会话，下一次定时重试即可 |
 | 想手动补跑一次 | Actions 页 → WorkBuddy Auto Signin → Run workflow；或本机运行 `python signin.py auto` |
 
 ---
@@ -265,7 +266,7 @@ python signin.py doctor         # 离线检查凭据格式与运行时能力，�
 
 本仓库在沿用其核心思路的基础上做了以下修改与扩展：
 
-- **新增每日 Hy4 flash 新对话任务**：每轮用 `hy4flash-free` 模型新建对话并发送「你好」，已并入 `auto` / `silent` 流程，也可 `python signin.py chat` 单独调试；
+- **新增每日 Hy4 flash 新对话任务**：每轮新建真实 WorkBuddy 会话、设置 `hy4flash-free` 模型并发送「你好」，会话落库并计入成长中心活跃分；已并入 `auto` / `silent` 流程，也可 `python signin.py chat` 单独调试；
 - **修复宠物旅行结束后不领取积分**：改为在到达状态/到达时间已过时发起领取，采用桌面端一致的空对象载荷，已领过则按跳过处理；
 - **改为云端为主的双定时**：GitHub Actions 每天北京时间 05:00、18:00 各跑一次完整流程，失败邮件提醒；不再使用每 4 小时轮询；
 - **新增凭据自动续期**：`export_plaintext.py`、`sync_credential.py`、`github_secret.py`、`setup_cloud_secret.py`、`setup_github_token.py` 及 Windows `install-windows.ps1`，实现「本机导出 → 校验 → 自动更新云端 Secret」；
