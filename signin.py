@@ -2155,6 +2155,8 @@ def run_daily(headers, endpoint, include_chat=False):
             out["chat_model"] = cout["model"]
         if cout.get("reply_preview"):
             out["chat_reply"] = cout["reply_preview"]
+        if cout.get("conversation_id"):
+            out["chat_conversation_id"] = cout["conversation_id"]
         if cout.get("http") is not None:
             out["chat_http"] = cout["http"]
         out["report"] += "；" + (cout.get("report") or "新对话任务无汇报")

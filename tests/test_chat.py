@@ -111,10 +111,12 @@ class ChatTaskTests(unittest.TestCase):
     def test_daily_runs_chat_only_when_requested(self):
         with patch.object(signin, "run_auto", return_value=(0, {"result": "CLAIMED", "report": "claimed"})), \
                 patch.object(signin, "run_growth", return_value=(0, {"result": "GROWTH", "report": "g", "idle": True})), \
-                patch.object(signin, "run_chat", return_value=(0, {"result": "CHAT_OK", "report": "chat ok"})) as chat:
+                patch.object(signin, "run_chat", return_value=(0, {"result": "CHAT_OK", "report": "chat ok",
+                                                                   "conversation_id": "conv-9"})) as chat:
             code, out, _ = signin.run_daily({}, "https://example.com", include_chat=True)
         self.assertEqual(code, 0)
         self.assertEqual(out["chat_result"], "CHAT_OK")
+        self.assertEqual(out["chat_conversation_id"], "conv-9")
         self.assertIn("chat ok", out["report"])
         self.assertFalse(out["needs_attention"])
         chat.assert_called_once()
